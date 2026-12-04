@@ -1,0 +1,21 @@
+{
+  "db": "~/.local/share/work-kg/kg.db（留空用默认；必须写绝对路径）",
+  "known_prefix": ["github.com/your-org/"],
+  "repos": [
+    {"name": "svc-a", "dir": "/abs/path/to/svc-a", "client_pkgs": ["client/svcb"],
+     "di_groups": {"api": "/svc-a/api"}},
+    {"name": "svc-b", "dir": "/abs/path/to/svc-b"}
+  ],
+  "links": [
+    {"from": "svc-a", "client_pkg": "client/svcb", "to": "svc-b", "prefixes": ["/api/v1"]}
+  ],
+  "docs": [
+    {"name": "notes", "dir": "/abs/path/to/notes", "exts": [".md"]},
+    {"name": "downloads", "dir": "/abs/path/to/Downloads", "max_depth": 3}
+  ],
+  "sessions": {
+    "projects_dir": "/abs/path/to/.claude/projects",
+    "claude_env": "/abs/path/to/env-file-with-ANTHROPIC_BASE_URL-and-ANTHROPIC_AUTH_TOKEN",
+    "model": "claude-opus-5-5"
+  }
+}
