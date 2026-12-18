@@ -100,6 +100,9 @@ var tools = []tool{
 	{Name: "kg_howto", Description: "查一件常做的事怎么办（步骤、找谁、用哪个工具 / 账号 / 环境），或一个工具 / 账号 / 环境 / 产品线 / 群 / 仓的用法与权限规则（如 AWS 账号读写边界、飞书能否自动发）。不带参数列目录。",
 		InputSchema: schema(nil, map[string]string{"query": "事情或对象的关键词，空格分隔取交集，如 正式库 SQL、aws、vela 测试服；留空列目录"}),
 		run:         func(q query.Q, a args) (string, error) { return q.Howto(a.Query) }},
+	{Name: "kg_item", Description: "查一件跨天跟踪的事项（kg today 每天把待办候选挂到 it-0001 这样的编号上）：状态（新来的 / 等我 / 等别人 / 在做 / 已完成）、首次出现、已挂天数、关闭原因、状态历史、在各来源（聊天 / PR / 台账 / 会话 / 记忆）的全部痕迹与相关的人。问「这件事拖了多久 / 什么时候关的 / 当初从哪冒出来的」时用。",
+		InputSchema: schema([]string{"query"}, map[string]string{"query": "事项编号（it-0003）或关键词（空格分隔取交集）"}),
+		run:         func(q query.Q, a args) (string, error) { return q.Item(a.Query) }},
 }
 
 // Serve 读 r 写 w，直到 r 结束。日志写 stderr（stdout 只能放协议帧）。

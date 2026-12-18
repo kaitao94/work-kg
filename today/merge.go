@@ -105,12 +105,67 @@ var (
 
 var notRepo = map[string]bool{"pr": true, "prs": true, "mr": true, "issue": true, "issues": true}
 
+// CanonCtx 在 Canon 认不出（短写对上多个仓）时看上下文：上下文里只出现某一个候选仓独有的词（如 vela、myvitals50），就归到它。
+// 例：「Vela接口协议」台账里的 cronjob#24 → ihealth-vela-backend-cronjob（另一个候选 ihealth-myvitals50-cronjob 的独有词没出现）。
+// 两个候选的独有词都出现、或都没出现，仍不猜。
+func (r *RepoResolver) CanonCtx(s, ctx string) string {
+	c := r.Canon(s)
+	if r == nil || strings.Contains(c, "/") || len(c) < 4 || ctx == "" {
+		return c
+	}
+	var cands []string
+	for _, n := range r.names {
+		if strings.HasSuffix(n, c) {
+			cands = append(cands, n)
+		}
+	}
+	if len(cands) < 2 {
+		return c
+	}
+	tokens := func(n string) map[string]bool {
+		out := map[string]bool{}
+		for _, t := range strings.FieldsFunc(n, func(r rune) bool { return r == '-' || r == '_' || r == '.' }) {
+			out[t] = true
+		}
+		return out
+	}
+	common := tokens(cands[0])
+	for _, n := range cands[1:] {
+		tn := tokens(n)
+		for t := range common {
+			if !tn[t] {
+				delete(common, t)
+			}
+		}
+	}
+	ctx = strings.ToLower(ctx)
+	hit := ""
+	for _, n := range cands {
+		for t := range tokens(n) {
+			if common[t] || len(t) < 3 || !strings.Contains(ctx, t) {
+				continue
+			}
+			if hit != "" && hit != n {
+				return c // 两个候选都有独有词出现：不猜
+			}
+			hit = n
+		}
+	}
+	if hit == "" {
+		return c
+	}
+	return r.full[hit]
+}
+
 // PRRefs 抽一段文字 / 链接里的 PR 身份（owner/name#N，小写）。只写「#305」不带仓名的认不出是哪个仓，不算。
-func PRRefs(s string, r *RepoResolver) []string {
+func PRRefs(s string, r *RepoResolver) []string { return PRRefsCtx(s, "", r) }
+
+// PRRefsCtx 同 PRRefs，短写仓名不唯一时用 ctx 消歧（见 CanonCtx）。
+func PRRefsCtx(s, ctx string, r *RepoResolver) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(repo, num string) {
-		k := r.Canon(repo) + "#" + num
+		k := r.CanonCtx(repo, ctx) + "#" + num
 		if !seen[k] {
 			seen[k] = true
 			out = append(out, k)
@@ -152,7 +207,7 @@ func IdentityKeys(c Candidate, r *RepoResolver) []string {
 			keys = append(keys, k)
 		}
 	}
-	for _, k := range PRRefs(text, r) {
+	for _, k := range PRRefsCtx(text, text, r) {
 		keys = append(keys, "pr:"+k)
 	}
 	return keys
@@ -290,6 +345,10 @@ func absorb(cs []Candidate, best int, idx []int) Candidate {
 	m.Who = append([]string(nil), m.Who...)
 	m.Links = append([]Link(nil), m.Links...)
 	m.Sources = []string{m.Source}
+	m.Parts = make([]Candidate, 0, len(idx))
+	for _, i := range idx {
+		m.Parts = append(m.Parts, cs[i].PartsOrSelf()...)
+	}
 	seenWho := map[string]bool{}
 	for _, w := range m.Who {
 		seenWho[w] = true

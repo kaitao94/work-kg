@@ -58,6 +58,22 @@ type Candidate struct {
 	FollowUp string   // 后续聊天里看起来已处理的依据；非空即「可能已处理」
 	Sources  []string // 跨来源合并后的全部来源（主来源在前）；没合并过为空
 	Also     []string // 合并进来的其它来源条目「来源：标题」
+
+	// 事项跟踪用的来源身份（不进模型、不进日报 JSON）
+	NodeID   string      // 聊天 / 会话：图节点 id
+	ConvHash string      // 聊天：会话哈希
+	File     string      // 台账 / 会话 / 记忆：文件路径
+	Line     int         // 台账 / 会话：行号
+	Text     string      // 台账：整行原文（Title 截断过）
+	Parts    []Candidate // 跨来源合并前的各条（含主条目）；没合并过为空
+}
+
+// PartsOrSelf 是合并前的各条；没合并过就是它自己。
+func (c Candidate) PartsOrSelf() []Candidate {
+	if len(c.Parts) == 0 {
+		return []Candidate{c}
+	}
+	return c.Parts
 }
 
 // ChatItem 是图里一条聊天抽取条目（kind=chatitem）解析后的样子。
@@ -142,6 +158,7 @@ type SessionTodo struct {
 	File    string
 	Line    int
 	Active  string // 会话最近活跃日期
+	NodeID  string // 图里这条待办的节点 id（decision:<会话>:<序号>）
 }
 
 // SessItem 是一个会话里抽出的条目（判断待办有没有被后文覆盖用）。

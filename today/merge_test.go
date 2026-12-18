@@ -224,7 +224,7 @@ func TestRender_JSONSummary(t *testing.T) {
 	if s.WaitingTotal != 3 || fmt.Sprint(s.WaitingInTop) != "[方瑶 张家丽、刘硕]" {
 		t.Errorf("等我总件数含已进建议先做的，人名按建议先做顺序：%+v", s)
 	}
-	want := map[string]int{SecWaiting: 3, SecTop: 2, SecTodo: 1, SecDecide: 1, SecProgress: 2, SecPeople: 1}
+	want := map[string]int{SecWaiting: 3, SecTop: 2, SecTodo: 1, SecDecide: 1, SecProgress: 2, SecPeople: 1, SecClosed: 0}
 	if fmt.Sprint(s.Counts) != fmt.Sprint(want) {
 		t.Errorf("各节条数：%v，want %v", s.Counts, want)
 	}

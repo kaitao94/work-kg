@@ -35,8 +35,9 @@ type Runner struct {
 	Progress ProgressSource
 	Sessions SessionSource
 	Members  MembersSource
-	Ranker   Ranker // nil = 只用规则
-	RankName string // 展示用，如模型名
+	Ranker   Ranker       // nil = 只用规则
+	RankName string       // 展示用，如模型名
+	Items    *ItemTracker // nil = 不跟踪事项
 
 	Loc       *time.Location
 	ReportDir string
@@ -72,7 +73,7 @@ type gathered struct {
 }
 
 // 数据源状态的固定顺序。
-var sourceOrder = []string{"聊天抽取", "PR 看板", "台账", "记忆在途", "昨日进度", "会话待办", "飞书群成员", "排序"}
+var sourceOrder = []string{"聊天抽取", "PR 看板", "台账", "记忆在途", "昨日进度", "会话待办", "飞书群成员", "事项", "排序"}
 
 func (r *Runner) out() io.Writer {
 	if r.Out == nil {
@@ -139,8 +140,15 @@ func (r *Runner) Run(ctx context.Context, date string) (*Result, error) {
 		}
 	}
 	before := len(cands)
-	cands = MergeCandidates(cands, NewRepoResolver(r.People.Repos, seenRepos))
+	resolver := NewRepoResolver(r.People.Repos, seenRepos)
+	cands = MergeCandidates(cands, resolver)
 	mergedN := before - len(cands)
+
+	// 事项：挂到跨天编号上、判关闭；已完成的不再进待办
+	itemOf, closed := map[string]ItemView{}, []ItemView(nil)
+	if r.Items != nil {
+		cands, itemOf, closed = r.trackItems(ctx, date, cands, resolver, match, g)
+	}
 
 	// 人员动态：近 7 天聊天 + 活跃群成员
 	groupName := map[string]string{}
@@ -247,7 +255,7 @@ func (r *Runner) Run(ctx context.Context, date string) (*Result, error) {
 	rep := Report{
 		Date: date, Weekday: WeekdayCN(day), Cands: cands, Top: top, RankBy: rankBy, Yesterday: progLabel,
 		Progress: g.progress, ChatDone: done, ChatDecid: decided, NewPeople: newPeople, TopPeople: topPeople,
-		Statuses: statuses, CostUSD: cost,
+		Statuses: statuses, CostUSD: cost, Items: itemOf, Closed: closed,
 	}
 	md, js := Render(rep)
 	res := &Result{Date: date, Markdown: md, JSON: js, Statuses: statuses, CostUSD: cost, Sections: SectionCounts(MakeLayout(cands, top), rep)}
@@ -357,6 +365,96 @@ func (r *Runner) gather(ctx context.Context, day time.Time) *gathered {
 	})
 	wg.Wait()
 	return g
+}
+
+// trackItems 跑事项跟踪：失败只进「事项」状态、清单照出（候选不带编号）；-dry 不调模型、不写 items.json 与图。
+func (r *Runner) trackItems(ctx context.Context, date string, cands []Candidate, resolver *RepoResolver, match people.Matcher,
+	g *gathered) ([]Candidate, map[string]ItemView, []ItemView) {
+	st := &SourceStatus{Name: "事项", OK: true}
+	g.status[st.Name] = st
+	var finder PairFinder
+	if !r.Dry && r.Items.Matcher != nil {
+		finder = func(in MatchInput) ([]MatchPair, error) { return safeMatch(ctx, r.Items.Matcher, in, &r.Usage) }
+	}
+	// 非 dry：Track→Save 全程持 items.json.lock，两个 kg today 同时跑不会互相覆盖；拿不到锁只跳过事项这一步，清单照出
+	if !r.Dry {
+		unlock, err := r.Items.Lock(ctx)
+		if err != nil {
+			st.OK, st.Note = false, Trunc(err.Error(), 200)
+			return cands, map[string]ItemView{}, nil
+		}
+		defer unlock()
+	}
+	env := TrackEnv{Chats: r.Chats}
+	if ms := g.status["记忆在途"]; ms != nil && ms.OK && r.Memory != nil {
+		env.MemoryOK, env.Memory = true, map[string]bool{}
+		for _, m := range g.memory {
+			env.Memory[m.File] = true
+		}
+	}
+	out, err := safeTrack(ctx, r.Items, date, cands, resolver, finder, env)
+	if err != nil {
+		st.OK, st.Note = false, Trunc(err.Error(), 200)
+		return cands, map[string]ItemView{}, nil
+	}
+	views := map[string]ItemView{}
+	var keep []Candidate
+	for _, c := range cands {
+		it := out.ItemOf[c.Key]
+		if it == nil {
+			keep = append(keep, c)
+			continue
+		}
+		if it.Status == StDone {
+			continue // 已完成的不进待办
+		}
+		views[c.Key] = ViewOf(it, date)
+		keep = append(keep, c)
+	}
+	var closed []ItemView
+	for _, it := range out.Closed {
+		closed = append(closed, ViewOf(it, date))
+	}
+	for _, it := range out.Book.Items {
+		if it.Status != StDone {
+			st.Count++
+		}
+	}
+	st.Note = out.Note
+	if hidden := len(cands) - len(keep); hidden > 0 {
+		st.Note += fmt.Sprintf("；%d 条候选属于已完成事项，不进待办", hidden)
+	}
+	switch {
+	case r.Dry:
+		st.Note += "；-dry 不写 items.json 与图"
+	case out.Stale:
+		msg := fmt.Sprintf("传入日期 %s 早于上次运行 %s，只算不写 items.json 与图", date, out.Book.LastRun)
+		st.Note += "；" + msg
+		fmt.Fprintln(r.out(), "事项："+msg)
+	default:
+		if err := r.Items.Save(ctx, out.Book, date, func(n string) string { return match.Match(n) }); err != nil {
+			st.OK, st.Note = false, joinNote(st.Note, Trunc(err.Error(), 160))
+		}
+	}
+	return keep, views, closed
+}
+
+func safeTrack(ctx context.Context, t *ItemTracker, date string, cands []Candidate, r *RepoResolver, f PairFinder, env TrackEnv) (out *ItemsOutcome, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return t.Track(ctx, date, cands, r, f, env)
+}
+
+func safeMatch(ctx context.Context, m ItemMatcher, in MatchInput, u *sessions.Usage) (ps []MatchPair, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return m.MatchItems(ctx, in, u)
 }
 
 func safeMembers(ctx context.Context, m MembersSource, ids []string) (ms map[string][]string, note string, err error) {
@@ -497,7 +595,7 @@ func BuildCandidates(in CandInput) []Candidate {
 			links = []Link{{Text: "原消息", URL: it.Link}}
 		}
 		out = append(out, Candidate{Source: SrcChat, Kind: kind, Title: it.Text, Who: who, Where: where, Since: it.Date,
-			Days: days(it.Date), Links: links, Waiting: kind == KindWaiting, FollowUp: it.FollowUp})
+			Days: days(it.Date), Links: links, Waiting: kind == KindWaiting, FollowUp: it.FollowUp, NodeID: it.ID, ConvHash: it.ConvHash})
 	}
 	for _, p := range in.PRs {
 		kind, label, ok := PRKind(p)
@@ -519,7 +617,8 @@ func BuildCandidates(in CandInput) []Candidate {
 	for _, s := range in.Sessions {
 		title := Trunc(s.Session, 30)
 		out = append(out, Candidate{Source: SrcSession, Kind: KindSession, Title: s.Topic + "：" + s.Text, Where: title,
-			Since: s.Active, Days: days(s.Active), Links: []Link{{Text: fmt.Sprintf("会话:%d", s.Line), URL: s.File}}})
+			Since: s.Active, Days: days(s.Active), Links: []Link{{Text: fmt.Sprintf("会话:%d", s.Line), URL: s.File}},
+			NodeID: s.NodeID, File: s.File, Line: s.Line})
 	}
 	// 台账：每份只取最近 maxLedgerPerFile 行（台账按时间往下记，行号大的新）
 	byFile := map[string][]LedgerLine{}
@@ -539,7 +638,7 @@ func BuildCandidates(in CandInput) []Candidate {
 		}
 		for _, l := range ls {
 			out = append(out, Candidate{Source: SrcLedger, Kind: KindLedger, Title: Trunc(l.Text, 160), Where: l.Topic,
-				Since: l.Date, Days: days(l.Date), Decision: true,
+				Since: l.Date, Days: days(l.Date), Decision: true, File: l.Path, Line: l.Line, Text: l.Text,
 				Links: []Link{{Text: fmt.Sprintf("%s:%d", filepath.Base(l.Path), l.Line), URL: l.Path}}})
 		}
 	}
@@ -549,7 +648,7 @@ func BuildCandidates(in CandInput) []Candidate {
 			url = filepath.Join(in.MemDir, m.File)
 		}
 		out = append(out, Candidate{Source: SrcMemory, Kind: KindMemory, Title: m.Title + "：" + m.Desc, Where: m.Title,
-			Days: -1, Decision: true, Links: []Link{{Text: m.File, URL: url}}})
+			Days: -1, Decision: true, Links: []Link{{Text: m.File, URL: url}}, File: m.File})
 	}
 	for i := range out {
 		out[i].Key = fmt.Sprintf("c%d", i+1)

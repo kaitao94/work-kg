@@ -15,6 +15,7 @@ const (
 	SecProgress = "progress"
 	SecDecide   = "decide"
 	SecPeople   = "people"
+	SecClosed   = "closed" // 昨天关掉的事项
 )
 
 // Report 是一天清单的全部内容。
@@ -32,6 +33,8 @@ type Report struct {
 	TopPeople []PersonStat
 	Statuses  []SourceStatus
 	CostUSD   float64
+	Items     map[string]ItemView // 候选 Key → 所属事项（没跟踪事项时为空）
+	Closed    []ItemView          // 本次关掉的事项
 }
 
 // JSONItem 是给飞书推送用的一条。
@@ -43,15 +46,19 @@ type JSONItem struct {
 	NextAction string   `json:"next_action"`
 	Links      []string `json:"links"`
 	People     []string `json:"people"`
-	Sources    []string `json:"sources,omitempty"` // 跨来源合并后的全部来源
-	Also       []string `json:"also,omitempty"`    // 合并进来的其它来源条目
+	Sources    []string `json:"sources,omitempty"`   // 跨来源合并后的全部来源
+	Also       []string `json:"also,omitempty"`      // 合并进来的其它来源条目
+	ItemID     string   `json:"item_id,omitempty"`   // 跨天事项编号（it-0001）
+	Opened     string   `json:"opened,omitempty"`    // 事项首次出现日期
+	DaysOpen   *int     `json:"days_open,omitempty"` // 已挂天数（自然日，Asia/Shanghai）
+	Status     string   `json:"status,omitempty"`    // 新来的 / 等我 / 等别人 / 在做 / 已完成
 }
 
 // JSONSummary 给飞书早报卡片：各节条数 + 别人在等我的总件数（含已并进建议先做、第 1 节只剩一行指过去的那些）。
 type JSONSummary struct {
 	WaitingTotal int            `json:"waiting_total"`
 	WaitingInTop []string       `json:"waiting_in_top"` // 已列进建议先做的等待项里等我的人（每件一个，多人用「、」连）
-	Counts       map[string]int `json:"counts"`         // 节键（waiting/top/todo/progress/decide/people）→ 条数（不受单节展示上限截断）
+	Counts       map[string]int `json:"counts"`         // 节键（waiting/top/todo/progress/decide/people/closed）→ 条数（不受单节展示上限截断）
 }
 
 // SectionCounts 是各节条数（Run 打印的统计与 JSON summary 同一口径）。
@@ -59,6 +66,7 @@ func SectionCounts(l Layout, r Report) map[string]int {
 	return map[string]int{
 		SecWaiting: len(l.Waiting) + len(l.WaitingInTop), SecTop: len(l.Top), SecTodo: groupCount(l.Todo), SecDecide: groupCount(l.Decide),
 		SecProgress: progressCount(r.Progress) + len(r.ChatDone) + len(r.ChatDecid), SecPeople: len(r.NewPeople),
+		SecClosed: len(r.Closed),
 	}
 }
 
@@ -154,9 +162,19 @@ func Render(r Report) (string, []byte) {
 		if len(srcs) == 0 {
 			srcs = []string{c.Source}
 		}
-		items = append(items, JSONItem{ID: len(items) + 1, Section: sec, Title: c.Title, Why: why, NextAction: next,
-			Links: nonNil(links), People: nonNil(ppl), Sources: srcs, Also: c.Also})
+		ji := JSONItem{ID: len(items) + 1, Section: sec, Title: c.Title, Why: why, NextAction: next,
+			Links: nonNil(links), People: nonNil(ppl), Sources: srcs, Also: c.Also}
+		if v, ok := r.Items[c.Key]; ok {
+			setItem(&ji, v)
+		}
+		items = append(items, ji)
 		return len(items)
+	}
+	itemSuf := func(c Candidate) string {
+		if v, ok := r.Items[c.Key]; ok {
+			return itemSuffix(v)
+		}
+		return ""
 	}
 
 	decideN := 0
@@ -183,7 +201,7 @@ func Render(r Report) (string, []byte) {
 	for _, c := range l.Waiting {
 		_, why := RuleScore(c)
 		add(SecWaiting, c, why, DefaultNext(c))
-		b.WriteString(waitingLine(c))
+		b.WriteString(strings.TrimSuffix(waitingLine(c), "\n") + itemSuf(c) + "\n")
 	}
 	if len(l.WaitingInTop) > 0 {
 		var ws []string
@@ -209,7 +227,7 @@ func Render(r Report) (string, []byte) {
 		}
 		n++
 		add(SecTop, c, p.Why, p.Next)
-		fmt.Fprintf(&b, "%d. %s\n   - 为什么：%s\n   - 下一步：%s%s\n", n, Trunc(c.Title, 100), p.Why, p.Next, linkSuffix(c))
+		fmt.Fprintf(&b, "%d. %s%s\n   - 为什么：%s\n   - 下一步：%s%s\n", n, Trunc(c.Title, 100), itemSuf(c), p.Why, p.Next, linkSuffix(c))
 		if len(c.Also) > 0 {
 			fmt.Fprintf(&b, "   - 同一件事还见于：%s\n", strings.Join(c.Also, "；"))
 		}
@@ -231,7 +249,7 @@ func Render(r Report) (string, []byte) {
 			}
 			_, why := RuleScore(c)
 			add(SecTodo, c, why, DefaultNext(c))
-			b.WriteString(todoLine(c))
+			b.WriteString(strings.TrimSuffix(todoLine(c), "\n") + itemSuf(c) + "\n")
 		}
 	}
 	if empty {
@@ -302,7 +320,7 @@ func Render(r Report) (string, []byte) {
 			if c.Since != "" {
 				date = c.Since[5:] + " "
 			}
-			fmt.Fprintf(&b, "- 【%s】%s%s%s%s\n", c.Where, date, Trunc(c.Title, 120), linkSuffix(c), alsoSuffix(c))
+			fmt.Fprintf(&b, "- 【%s】%s%s%s%s%s\n", c.Where, date, Trunc(c.Title, 120), linkSuffix(c), alsoSuffix(c), itemSuf(c))
 		}
 	}
 
@@ -331,6 +349,22 @@ func Render(r Report) (string, []byte) {
 		fmt.Fprintf(&b, "- 名单内互动 Top（条目数）：%s\n", strings.Join(ps, "、"))
 	}
 
+	b.WriteString("\n## 7. 昨天关掉的\n\n")
+	if len(r.Closed) == 0 {
+		b.WriteString("- 无\n")
+	}
+	for _, v := range r.Closed {
+		var links []string
+		for _, l := range v.Links {
+			links = append(links, l.URL)
+		}
+		fmt.Fprintf(&b, "- %s %s · 挂了 %d 天 · %s%s\n", v.ID, Trunc(v.Title, 100), v.Days, v.CloseReason, linkSuffix(Candidate{Links: v.Links}))
+		ji := JSONItem{ID: len(items) + 1, Section: SecClosed, Title: v.Title, Why: "关闭原因：" + v.CloseReason,
+			Links: nonNil(links), People: nonNil(append([]string(nil), v.Who...))}
+		setItem(&ji, v)
+		items = append(items, ji)
+	}
+
 	b.WriteString("\n## 数据源状态\n\n")
 	for _, s := range r.Statuses {
 		st := "成功"
@@ -353,6 +387,16 @@ func Render(r Report) (string, []byte) {
 	}
 	js, _ := json.MarshalIndent(JSONReport{Date: r.Date, RankBy: r.RankBy, Summary: sum, Items: nonNilItems(items), Sources: r.Statuses, CostUSD: r.CostUSD}, "", "  ")
 	return b.String(), js
+}
+
+func setItem(ji *JSONItem, v ItemView) {
+	d := v.Days
+	ji.ItemID, ji.Opened, ji.DaysOpen, ji.Status = v.ID, v.Opened, &d, v.Status
+}
+
+// itemSuffix：候选行尾的事项编号、状态与已挂天数。
+func itemSuffix(v ItemView) string {
+	return fmt.Sprintf(" · %s（%s，已挂 %d 天）", v.ID, v.Status, v.Days)
 }
 
 func linkList(u string) []string {

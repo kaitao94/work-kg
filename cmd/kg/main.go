@@ -785,15 +785,19 @@ func runToday(cfg *Config, st *store.Store, date string, dry bool) error {
 	if tc.MemoryIndex != "" {
 		r.Memory = today.FileMemory{Path: tc.MemoryIndex}
 	}
+	// 事项：真值 items.json（-dry 只算不写），每次整体写进图（来源 items）
+	r.Items = &today.ItemTracker{Path: filepath.Join(tc.DataDir, "items.json"), PRState: today.GhPRState{}, Graph: today.GraphItems{Store: st}}
 	if !dry {
 		env, err := sessions.LoadEnv(cfg.Sessions.ClaudeEnv, "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
 		if err != nil {
-			fmt.Printf("today: 读模型网关配置失败，只用规则排序：%v\n", err)
+			fmt.Printf("today: 读模型网关配置失败，只用规则排序、事项用文本相似：%v\n", err)
 		} else {
+			x := sessions.NewExtractor(env["ANTHROPIC_BASE_URL"], env["ANTHROPIC_AUTH_TOKEN"], model)
 			r.Ranker = today.CachedRanker{
-				R:    today.ModelRanker{X: sessions.NewExtractor(env["ANTHROPIC_BASE_URL"], env["ANTHROPIC_AUTH_TOKEN"], model), Me: chats.MeDescription(f)},
+				R:    today.ModelRanker{X: x, Me: chats.MeDescription(f)},
 				Path: filepath.Join(tc.DataDir, "rank-cache.json"),
 			}
+			r.Items.Matcher = today.ModelItemMatcher{X: x, Me: chats.MeDescription(f)}
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
@@ -803,7 +807,7 @@ func runToday(cfg *Config, st *store.Store, date string, dry bool) error {
 		return err
 	}
 	var secs []string
-	for _, k := range []string{today.SecWaiting, today.SecTop, today.SecTodo, today.SecProgress, today.SecDecide, today.SecPeople} {
+	for _, k := range []string{today.SecWaiting, today.SecTop, today.SecTodo, today.SecProgress, today.SecDecide, today.SecPeople, today.SecClosed} {
 		secs = append(secs, fmt.Sprintf("%s=%d", k, res.Sections[k]))
 	}
 	fmt.Printf("today %s %s calls=%d in_tok=%d out_tok=%d cost_usd=%.2f\n", res.Date, strings.Join(secs, " "), r.Usage.Calls, r.Usage.Input, r.Usage.Output, res.CostUSD)

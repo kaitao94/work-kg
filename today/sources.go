@@ -205,7 +205,7 @@ func (g GraphSessions) SessionTodos(ctx context.Context, since time.Time) ([]Ses
 		}
 		r.Close()
 		for _, t := range UncoveredTodos(items) {
-			out = append(out, SessionTodo{Session: s.title, Topic: t.Topic, Text: t.Text, File: s.file, Line: t.Line, Active: s.mtime.Format(DateLayout)})
+			out = append(out, SessionTodo{Session: s.title, Topic: t.Topic, Text: t.Text, File: s.file, Line: t.Line, Active: s.mtime.Format(DateLayout), NodeID: t.ID})
 		}
 	}
 	if len(out) > max {
