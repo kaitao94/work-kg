@@ -4,6 +4,7 @@ package sessions
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -52,14 +53,20 @@ type rawBlock struct {
 
 // Parse 读一个会话文件，只保留用户输入与助手可见文字（丢掉工具调用 / 工具结果 / 系统提醒）。
 func Parse(path string) (*Session, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	return ParseBytes(path, data)
+}
+
+// ParseBytes 从已读出的文件内容解析；只解析到最后一个换行（正在写的半行不收，留给下次），
+// 这样增量抽取的字节偏移与消息行号对得上。
+func ParseBytes(path string, data []byte) (*Session, error) {
+	data = data[:completeLen(data)]
 	// ID 取文件名：续接 / 分叉出来的会话文件开头几行带的是父会话的 sessionId，取它会让两个文件撞成同一个 ID
 	s := &Session{ID: strings.TrimSuffix(filepath.Base(path), ".jsonl"), Path: path}
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	line := 0
 	for sc.Scan() {
@@ -117,23 +124,7 @@ func contentText(raw json.RawMessage) string {
 
 // Chunks 把会话切成若干段精简稿，每段不超过 maxChars 字符。
 func (s *Session) Chunks(maxChars int) []string {
-	var out []string
-	var b strings.Builder
-	for _, m := range s.Msgs {
-		role := "用户"
-		if m.Role == "assistant" {
-			role = "助手"
-		}
-		entry := fmt.Sprintf("[L%d %s] %s\n\n", m.Line, role, m.Text)
-		if b.Len() > 0 && b.Len()+len(entry) > maxChars {
-			out = append(out, b.String())
-			b.Reset()
-		}
-		b.WriteString(entry)
-	}
-	if b.Len() > 0 {
-		out = append(out, b.String())
-	}
+	_, out := chunkMsgs(s.Msgs, maxChars)
 	return out
 }
 

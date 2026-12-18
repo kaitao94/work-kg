@@ -28,7 +28,9 @@ func TestParseKeepsOnlyReadableTextWithLineNumbers(t *testing.T) {
 	}
 	// 文件名是 s1，首行 sessionId 是父会话 parent：ID 必须取文件名
 	lines[1] = strings.Replace(lines[1], `"sessionId":"s1"`, `"sessionId":"parent"`, 1)
-	s, err := Parse(writeFile(t, "s1.jsonl", strings.Join(lines, "\n")))
+	// 最后一行没有换行 = 还在写的半行，不解析（Claude Code 每行都以换行结尾，下次补齐后再收）
+	half := `{"type":"user","sessionId":"s1","message":{"role":"user","content":"半行"}}`
+	s, err := Parse(writeFile(t, "s1.jsonl", strings.Join(lines, "\n")+"\n"+half))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kaitao94/work-kg/docs"
 )
@@ -83,4 +84,20 @@ func contains(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+func TestRecentCutoff(t *testing.T) {
+	if !recentCutoff(time.Now(), 0).IsZero() || !recentCutoff(time.Now(), -1).IsZero() {
+		t.Error("0 / 负数 = 不限")
+	}
+	// UTC 12-17 17:30 = 上海 12-18 01:30：按上海日历算今天是 12-18，往前 3 天 = 12-15 00:00 +08
+	now := time.Date(2026, 12, 17, 17, 30, 0, 0, time.UTC)
+	got := recentCutoff(now, 3)
+	want := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Errorf("recentCutoff = %v，want %v", got, want)
+	}
+	if got := recentCutoff(now, 1); !got.Equal(time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC)) {
+		t.Errorf("N=1 应从昨天 0 点起：%v", got)
+	}
 }

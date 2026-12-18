@@ -2,9 +2,10 @@
 //
 //	kg index [-config 路径] [-repo 名]   按配置抽取各仓 Go 代码入图，再做跨服务连线
 //	kg docs  [-config 路径] [-repo 来源名]  文档来源入图（依赖代码节点做字典，先跑 index）
-//	kg sessions [-limit N] [-match 子串] [-dry]  Claude 会话抽决策/结论/待办入图（调网关，按文件大小+mtime 缓存）
+//	kg sessions [-limit N] [-match 子串] [-recent-days N] [-dry]  Claude 会话抽决策/结论/待办入图（调网关，按文件大小+mtime 缓存）
 //	kg people [-collect] [-feishu]       人物 / 工具 / 账号 / 流程入图（YAML 真值）；-collect 加采 git 提交与 GitHub PR，-feishu 查 open_id
 //	kg chats [-date D] [-since-last] [-dry]  每日聊天（飞书 + 收件箱）抽待办 / 决策 / 等我回复入图并写日报（调网关，按内容哈希缓存）
+//	kg today [-date D] [-dry]             今日工作清单：别人在等我 / 建议先做 / 其余待办 / 昨日进度 / 等我拍板 / 人员动态（排序调一次模型，按内容哈希缓存）
 //	kg mcp                                MCP stdio 服务（给 Claude Code 注册用）
 //	kg stats                              打印各来源节点/边数量
 //	kg sql "<SELECT ...>"                 调试用只读查询
@@ -29,6 +30,7 @@ import (
 	"github.com/kaitao94/work-kg/query"
 	"github.com/kaitao94/work-kg/sessions"
 	"github.com/kaitao94/work-kg/store"
+	"github.com/kaitao94/work-kg/today"
 )
 
 // Config 是 ~/.config/work-kg/config.json 的结构（含本机路径，不进仓）。
@@ -42,6 +44,17 @@ type Config struct {
 	Sessions    SessConf      `json:"sessions"`
 	PeopleFile  string        `json:"people_file"` // 人物 / 工具 / 流程真值 YAML；空 = ~/.config/work-kg/people.yaml
 	Chats       ChatsConf     `json:"chats"`
+	Today       TodayConf     `json:"today"`
+}
+
+// TodayConf 是每日工作清单的配置；全部可省略。
+type TodayConf struct {
+	ReportDir   string   `json:"report_dir"`   // 默认 <chats.topics_dir>/每日工作
+	DataDir     string   `json:"data_dir"`     // 排序缓存、群成员缓存，默认 <图库目录>/today
+	PRBoard     string   `json:"pr_board"`     // 默认 ~/.claude/scripts/pr-board.py
+	PRCache     string   `json:"pr_cache"`     // pr-board 失败时读的缓存，默认 ~/.claude/state/pr-board.txt
+	MemoryIndex string   `json:"memory_index"` // 默认 docs 里名为 memory 的来源目录下的 MEMORY.md
+	LedgerGlobs []string `json:"ledger_globs"` // 默认 <topics_dir>/*/台账*.md 与 ~/Documents/ihealth/workspace/*/台账.md
 }
 
 // ChatsConf 是每日聊天的配置；全部可省略。
@@ -108,10 +121,11 @@ func main() {
 	only := fs.String("repo", "", "只重建这一个仓")
 	limit := fs.Int("limit", 0, "sessions: 最多处理几个会话（0 = 不限）")
 	match := fs.String("match", "", "sessions: 只处理路径或首条消息含此子串的会话")
+	recentDays := fs.Int("recent-days", 0, "sessions: 只处理 jsonl 修改时间在最近 N 天内的会话（Asia/Shanghai 今天 0 点往前 N 天起算；0 = 不限）")
 	dry := fs.Bool("dry", false, "sessions / chats: 只统计要发多少字 / 多少消息，不调用模型、不写库")
 	collect := fs.Bool("collect", false, "people: 采集 git 提交与 GitHub PR 作者 / 评审人")
 	feishu := fs.Bool("feishu", false, "people: 用 feishu-gw 按姓名查 open_id（只收唯一命中）")
-	date := fs.String("date", "", "chats: 处理哪一天 YYYY-MM-DD（默认昨天）")
+	date := fs.String("date", "", "chats: 处理哪一天 YYYY-MM-DD（默认昨天）；today: 生成哪一天的清单（默认今天）")
 	sinceLast := fs.Bool("since-last", false, "chats: 从上次成功日期的下一天补到昨天（最多 7 天）")
 	_ = fs.Parse(os.Args[2:])
 	cfg, err := loadConfig(*cfgPath)
@@ -128,11 +142,13 @@ func main() {
 	case "docs":
 		err = runDocs(cfg, st, *only)
 	case "sessions":
-		err = runSessions(cfg, st, *limit, *match, *dry)
+		err = runSessions(cfg, st, *limit, *match, *recentDays, *dry)
 	case "people":
 		err = runPeople(cfg, st, *collect, *feishu)
 	case "chats":
 		err = runChats(cfg, st, *date, *sinceLast, *dry)
+	case "today":
+		err = runToday(cfg, st, *date, *dry)
 	case "mcp":
 		err = mcp.Serve(query.Q{DB: st.DB}, os.Stdin, os.Stdout)
 	case "stats":
@@ -380,18 +396,13 @@ func runSQL(st *store.Store, q string) error {
 // Opus 5.5 单价（美元 / 百万 token），来源 claude-api skill shared/models.md；只用于汇报估算。
 const priceIn, priceOut = 4.0, 20.0
 
-func runSessions(cfg *Config, st *store.Store, limit int, match string, dry bool) error {
+func runSessions(cfg *Config, st *store.Store, limit int, match string, recentDays int, dry bool) error {
 	sc := cfg.Sessions
-	home, _ := os.UserHomeDir()
-	if sc.ProjectsDir == "" {
-		sc.ProjectsDir = filepath.Join(home, ".claude", "projects")
-	}
+	sc.ProjectsDir = sessProjectsDir(cfg)
 	if sc.Model == "" {
 		sc.Model = "claude-opus-5-5"
 	}
-	if sc.Cache == "" {
-		sc.Cache = filepath.Join(filepath.Dir(cfg.DB), "sessions-cache.json")
-	}
+	sc.Cache = sessCachePath(cfg)
 	if sc.ChunkChars == 0 {
 		sc.ChunkChars = 80000
 	}
@@ -399,6 +410,7 @@ func runSessions(cfg *Config, st *store.Store, limit int, match string, dry bool
 	if err != nil {
 		return err
 	}
+	cutoff := recentCutoff(time.Now(), recentDays)
 	var ext *sessions.Extractor
 	if !dry {
 		env, err := sessions.LoadEnv(sc.ClaudeEnv, "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
@@ -414,6 +426,11 @@ func runSessions(cfg *Config, st *store.Store, limit int, match string, dry bool
 	cache := sessions.LoadCache(sc.Cache)
 	var usage sessions.Usage
 	done, cached, totalChars, totalChunks, totalItems, failed := 0, 0, 0, 0, 0, 0
+	nFull, nTail, nSkip := 0, 0, 0
+	var ex sessions.ExtractFunc
+	if !dry {
+		ex = func(ctx context.Context, c string) ([]sessions.Item, error) { return ext.Extract(ctx, c, &usage) }
+	}
 	for _, f := range files {
 		if limit > 0 && done >= limit {
 			break
@@ -422,7 +439,15 @@ func runSessions(cfg *Config, st *store.Store, limit int, match string, dry bool
 		if err != nil {
 			continue
 		}
-		s, err := sessions.Parse(f)
+		if !cutoff.IsZero() && info.ModTime().Before(cutoff) {
+			continue
+		}
+		data, err := os.ReadFile(f)
+		if err != nil {
+			fmt.Println("  skip:", err)
+			continue
+		}
+		s, err := sessions.ParseBytes(f, data)
 		if err != nil {
 			fmt.Println("  skip:", err)
 			continue
@@ -434,49 +459,57 @@ func runSessions(cfg *Config, st *store.Store, limit int, match string, dry bool
 			continue
 		}
 		done++
-		chunks := s.Chunks(sc.ChunkChars)
-		for _, c := range chunks {
-			totalChars += len(c)
-		}
-		totalChunks += len(chunks)
-		if dry {
-			continue
-		}
+		mode := "cached"
 		ce, ok := cache[f]
-		if !ok || ce.Size != info.Size() || ce.Mtime != info.ModTime().Unix() {
-			var items []sessions.Item
-			ok := true
-			for i, c := range chunks {
-				got, err := ext.Extract(context.Background(), c, &usage)
-				if err != nil {
-					fmt.Printf("  fail %s chunk %d/%d: %v\n", s.ID, i+1, len(chunks), err)
-					ok = false
-					break
-				}
-				items = append(items, got...)
+		if ok && ce.Size == int64(len(data)) && ce.Mtime == info.ModTime().Unix() {
+			cached++
+			if dry {
+				continue
 			}
-			if !ok {
+		} else {
+			// 只追加 → 只抽新增尾段（带前文上下文）；改写 / 截断 / 从没抽过 → 整段
+			res, err := sessions.Update(context.Background(), s, data, int64(len(data)), info.ModTime().Unix(), ce, ok, sc.ChunkChars, ex)
+			mode = res.Mode
+			totalChunks += res.Chunks
+			totalChars += res.Chars
+			switch res.Mode {
+			case sessions.ModeFull:
+				nFull++
+			case sessions.ModeTail:
+				nTail++
+			default:
+				nSkip++
+			}
+			if dry {
+				continue
+			}
+			if err != nil {
+				fmt.Printf("  fail %s (%s, %d/%d 段): %v\n", s.ID, res.Mode, res.Calls, res.Chunks, err)
 				failed++
 				continue // 不写缓存、不动图里旧数据，下次重试
 			}
-			ce = sessions.CacheEntry{Size: info.Size(), Mtime: info.ModTime().Unix(), Items: items}
+			ce = res.Entry
 			cache[f] = ce
 			if err := cache.Save(sc.Cache); err != nil {
 				return fmt.Errorf("save cache: %w", err)
 			}
-		} else {
-			cached++
 		}
+		// 按会话整体重写（来源 = sess:<id>）：Items 是累计的，旧条目按下标编号，节点 id 与内容不变，尾段新条目接着编号
 		nodes, edges := sessions.Build(s, ce.Items, dict.Mentions)
 		if err := st.Replace(sessions.RepoName(s.ID), nodes, edges); err != nil {
 			return fmt.Errorf("write session %s: %w", s.ID, err)
 		}
 		totalItems += len(ce.Items)
-		fmt.Printf("%s items=%d chunks=%d %s\n", shortID(s.ID), len(ce.Items), len(chunks), s.Title())
+		fmt.Printf("%s items=%d mode=%s %s\n", shortID(s.ID), len(ce.Items), mode, s.Title())
+	}
+	if dry {
+		fmt.Printf("sessions=%d unchanged=%d need_extract=%d (full=%d tail=%d) no_new_lines=%d need_chunks=%d need_chars=%d\n",
+			done, cached, nFull+nTail, nFull, nTail, nSkip, totalChunks, totalChars)
+		return nil
 	}
 	cost := float64(usage.Input)/1e6*priceIn + float64(usage.Output)/1e6*priceOut
-	fmt.Printf("sessions=%d cached=%d failed=%d chunks=%d chars=%d items=%d calls=%d in_tok=%d out_tok=%d cost_usd=%.2f\n",
-		done, cached, failed, totalChunks, totalChars, totalItems, usage.Calls, usage.Input, usage.Output, cost)
+	fmt.Printf("sessions=%d cached=%d full=%d tail=%d skip=%d failed=%d chunks=%d chars=%d items=%d calls=%d in_tok=%d out_tok=%d cost_usd=%.2f\n",
+		done, cached, nFull, nTail, nSkip, failed, totalChunks, totalChars, totalItems, usage.Calls, usage.Input, usage.Output, cost)
 	return nil
 }
 
@@ -652,4 +685,173 @@ func shortID(id string) string {
 		return id[:8]
 	}
 	return id
+}
+
+// topicsDir 是 dev-notes 话题根目录：chats.topics_dir，否则 docs 里名为 dev-notes 的来源。
+func topicsDir(cfg *Config) string {
+	if cfg.Chats.TopicsDir != "" {
+		return cfg.Chats.TopicsDir
+	}
+	for _, d := range cfg.Docs {
+		if d.Name == "dev-notes" {
+			return d.Dir
+		}
+	}
+	return ""
+}
+
+func runToday(cfg *Config, st *store.Store, date string, dry bool) error {
+	home, _ := os.UserHomeDir()
+	tc := cfg.Today
+	topics := topicsDir(cfg)
+	if tc.ReportDir == "" && topics != "" {
+		tc.ReportDir = filepath.Join(topics, "每日工作")
+	}
+	if tc.ReportDir == "" && !dry {
+		return fmt.Errorf("config.json 里既没有 today.report_dir，也没有名为 dev-notes 的 docs 来源，不知道清单写哪")
+	}
+	if tc.DataDir == "" {
+		tc.DataDir = filepath.Join(filepath.Dir(cfg.DB), "today")
+	}
+	if tc.PRBoard == "" {
+		tc.PRBoard = filepath.Join(home, ".claude", "scripts", "pr-board.py")
+	}
+	if tc.PRCache == "" {
+		tc.PRCache = filepath.Join(home, ".claude", "state", "pr-board.txt")
+	}
+	if tc.MemoryIndex == "" {
+		for _, d := range cfg.Docs {
+			if d.Name == "memory" {
+				tc.MemoryIndex = filepath.Join(d.Dir, "MEMORY.md")
+			}
+		}
+	}
+	if len(tc.LedgerGlobs) == 0 {
+		if topics != "" {
+			tc.LedgerGlobs = append(tc.LedgerGlobs, filepath.Join(topics, "*", "台账*.md"))
+		}
+		tc.LedgerGlobs = append(tc.LedgerGlobs, filepath.Join(home, "Documents", "ihealth", "workspace", "*", "台账.md"))
+	}
+	loc := chats.Location()
+	if date == "" {
+		date = chats.Today(time.Now(), loc)
+	}
+
+	f, err := people.Load(peopleFile(cfg))
+	if err != nil {
+		return err
+	}
+	// 昨日进度：people.yaml 的仓目录，缺的从 config.json repos 补；作者 = 本人的姓名、别名、GitHub 登录名
+	cfgDirs := map[string]string{}
+	for _, r := range cfg.Repos {
+		cfgDirs[r.Name] = r.Dir
+	}
+	dirs := map[string]string{}
+	for _, r := range f.Repos {
+		d := r.Dir
+		if d == "" {
+			d = cfgDirs[r.ID]
+		}
+		if d != "" {
+			dirs[r.ID] = gitRoot(d)
+		}
+	}
+	var authors []string
+	for _, p := range f.People {
+		if p.ID == f.Me {
+			authors = append(append(append(authors, p.Name), p.Aliases...), p.GitHub...)
+		}
+	}
+	model := cfg.Sessions.Model
+	if model == "" {
+		model = "claude-opus-5-5"
+	}
+	r := &today.Runner{
+		People:    f,
+		Chats:     today.GraphChats{DB: st.DB},
+		PRs:       today.BoardPRs{Script: tc.PRBoard, CachePath: tc.PRCache, Now: time.Now},
+		Ledgers:   today.FileLedgers{Globs: tc.LedgerGlobs},
+		Progress:  today.GitProgress{Repos: dirs, Authors: authors},
+		Sessions:  today.GraphSessions{DB: st.DB, ProjectsDir: sessProjectsDir(cfg), CachePath: sessCachePath(cfg)},
+		Members:   today.FeishuMembers{CachePath: filepath.Join(tc.DataDir, "members.json"), Today: date},
+		RankName:  model,
+		Loc:       loc,
+		ReportDir: tc.ReportDir,
+		Dry:       dry,
+		Out:       os.Stdout,
+		PriceIn:   priceIn,
+		PriceOut:  priceOut,
+	}
+	if tc.MemoryIndex != "" {
+		r.Memory = today.FileMemory{Path: tc.MemoryIndex}
+	}
+	if !dry {
+		env, err := sessions.LoadEnv(cfg.Sessions.ClaudeEnv, "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
+		if err != nil {
+			fmt.Printf("today: 读模型网关配置失败，只用规则排序：%v\n", err)
+		} else {
+			r.Ranker = today.CachedRanker{
+				R:    today.ModelRanker{X: sessions.NewExtractor(env["ANTHROPIC_BASE_URL"], env["ANTHROPIC_AUTH_TOKEN"], model), Me: chats.MeDescription(f)},
+				Path: filepath.Join(tc.DataDir, "rank-cache.json"),
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	res, err := r.Run(ctx, date)
+	if err != nil {
+		return err
+	}
+	var secs []string
+	for _, k := range []string{today.SecWaiting, today.SecTop, today.SecTodo, today.SecProgress, today.SecDecide, today.SecPeople} {
+		secs = append(secs, fmt.Sprintf("%s=%d", k, res.Sections[k]))
+	}
+	fmt.Printf("today %s %s calls=%d in_tok=%d out_tok=%d cost_usd=%.2f\n", res.Date, strings.Join(secs, " "), r.Usage.Calls, r.Usage.Input, r.Usage.Output, res.CostUSD)
+	for _, s := range res.Statuses {
+		ok := "ok"
+		if !s.OK {
+			ok = "FAIL"
+		}
+		fmt.Printf("  %-6s %-4s n=%d %s\n", s.Name, ok, s.Count, s.Note)
+	}
+	if res.ReportPath != "" {
+		fmt.Printf("  清单：%s\n  JSON：%s\n", res.ReportPath, res.JSONPath)
+	}
+	return nil
+}
+
+// gitRoot 把 config.json 里指向子目录的仓（如 console/backend）退回到含 .git 的目录；找不到就原样返回。
+func gitRoot(dir string) string {
+	for d := dir; d != "/" && d != "."; d = filepath.Dir(d) {
+		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
+			return d
+		}
+	}
+	return dir
+}
+
+// sessProjectsDir / sessCachePath：kg sessions 与 kg today 共用的默认值（today 用缓存判断会话抽取是否覆盖当前内容）。
+func sessProjectsDir(cfg *Config) string {
+	if cfg.Sessions.ProjectsDir != "" {
+		return cfg.Sessions.ProjectsDir
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".claude", "projects")
+}
+
+func sessCachePath(cfg *Config) string {
+	if cfg.Sessions.Cache != "" {
+		return cfg.Sessions.Cache
+	}
+	return filepath.Join(filepath.Dir(cfg.DB), "sessions-cache.json")
+}
+
+// recentCutoff 是 -recent-days 的起点：Asia/Shanghai 今天 0 点往前 days 天（与 kg today 会话窗口同口径）；days <= 0 返回零值 = 不限。
+func recentCutoff(now time.Time, days int) time.Time {
+	if days <= 0 {
+		return time.Time{}
+	}
+	loc := time.FixedZone("CST", 8*3600)
+	t := now.In(loc)
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -days)
 }

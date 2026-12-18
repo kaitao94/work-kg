@@ -90,11 +90,14 @@ func LoadEnv(path string, keys ...string) (map[string]string, error) {
 	return out, sc.Err()
 }
 
-// CacheEntry 记一个会话文件上次抽取时的大小与修改时间，未变就跳过（省调用费）。
+// CacheEntry 记一个会话文件上次抽取时的大小与修改时间（未变就跳过），以及已抽到的字节偏移与该前缀的哈希（只追加时只抽尾段）。
+// Items 是该会话累计的全部条目：尾段抽出的接在后面，Build 按下标编节点 id，旧条目 id 不变。
 type CacheEntry struct {
-	Size  int64  `json:"size"`
-	Mtime int64  `json:"mtime"`
-	Items []Item `json:"items"`
+	Size       int64  `json:"size"`
+	Mtime      int64  `json:"mtime"`
+	Offset     int64  `json:"offset,omitempty"`      // 已抽到的最后一个完整行末尾；0 = 旧版缓存（按 Size 处理）
+	PrefixHash string `json:"prefix_hash,omitempty"` // sha256(文件[:Offset])，对不上 = 被改写，整段重抽
+	Items      []Item `json:"items"`
 }
 
 // Cache 是 path -> CacheEntry 的本地缓存文件。

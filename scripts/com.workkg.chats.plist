@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  每日聊天：工作日（周一到周五）8:30 跑 kg chats -since-last（周一会补周末）。
+  每日聊天 + 今日工作：工作日（周一到周五）8:30 跑 scripts/kg-morning.sh——
+  先 kg chats -since-last（周一会补周末），再 kg sessions -recent-days 3（近 3 天会话增量抽取，只抽新增尾段，调网关有花费），
+  最后 kg today 写 dev-notes/每日工作/当天.md；前一步失败不挡后一步。
   路径按本机写死（2026-12-18 用 which 查的）：feishu-gw 在 ~/.local/bin（Python 脚本，需要 python3 所在目录），gh 在 /opt/homebrew/bin。
   启用（模板只是文件，不会自动加载）：
     mkdir -p ~/.local/share/work-kg/chats
@@ -16,9 +18,8 @@
 	<string>com.workkg.chats</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Users/likaitao/Documents/ihealth/go/MyVitals/work-kg/bin/kg</string>
-		<string>chats</string>
-		<string>-since-last</string>
+		<string>/bin/bash</string>
+		<string>/Users/likaitao/Documents/ihealth/go/MyVitals/work-kg/scripts/kg-morning.sh</string>
 	</array>
 	<key>WorkingDirectory</key>
 	<string>/Users/likaitao/Documents/ihealth/go/MyVitals/work-kg</string>
