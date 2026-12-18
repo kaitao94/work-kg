@@ -509,7 +509,7 @@ func TestRun_ItemsAcrossTwoDays(t *testing.T) {
 	if chat1 == nil || chat1.ItemID == "" || chat1.Status != StNew || chat1.Opened != "2026-12-16" || chat1.DaysOpen == nil || *chat1.DaysOpen != 1 {
 		t.Fatalf("第 1 天聊天条目要带事项编号 / 新来的 / 首次出现 / 已挂天数：%+v", chat1)
 	}
-	if !strings.Contains(res1.Markdown, chat1.ItemID+"（新来的，已挂 1 天）") {
+	if !strings.Contains(res1.Markdown, chat1.ItemID+"（新来的，自 "+shortDate(chat1.Opened)+" 已挂 1 天）") {
 		t.Errorf("md 要写「已挂 N 天」：\n%s", res1.Markdown)
 	}
 	if graph.n != 3 {

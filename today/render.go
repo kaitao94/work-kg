@@ -396,7 +396,8 @@ func setItem(ji *JSONItem, v ItemView) {
 
 // itemSuffix：候选行尾的事项编号、状态与已挂天数。
 func itemSuffix(v ItemView) string {
-	return fmt.Sprintf(" · %s（%s，已挂 %d 天）", v.ID, v.Status, v.Days)
+	// 写明起算日：事项从最早一条痕迹算起，与条目正文里某人「等 N 天」（只算那条消息）口径不同，不写起算日会读成矛盾。
+	return fmt.Sprintf(" · %s（%s，自 %s 已挂 %d 天）", v.ID, v.Status, shortDate(v.Opened), v.Days)
 }
 
 func linkList(u string) []string {
@@ -488,4 +489,12 @@ func shortRepo(r string) string {
 // WeekdayCN 是中文星期。
 func WeekdayCN(t time.Time) string {
 	return [...]string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}[t.Weekday()]
+}
+
+// shortDate：YYYY-MM-DD → MM-DD；格式不对原样返回。
+func shortDate(d string) string {
+	if len(d) == 10 && d[4] == '-' && d[7] == '-' {
+		return d[5:]
+	}
+	return d
 }
