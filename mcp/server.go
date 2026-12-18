@@ -66,10 +66,10 @@ func schema(required []string, props map[string]string) map[string]any {
 const nameDesc = "符号名或完整节点 ID，如 ReminderHandler.Create、go:<包>.<类型>.<方法>、route:v5-cronjob:/api/v1/reminders/create"
 
 var tools = []tool{
-	{Name: "kg_search", Description: "在工作知识图谱里全文检索：Go 代码符号、路由、表、仓外文档（留档 / 记忆 / 下载文件）、Claude 会话里抽出的决策 / 结论 / 待办。查业务话题、找历史决定时先用它。",
+	{Name: "kg_search", Description: "在工作知识图谱里全文检索：Go 代码符号、路由、表、仓外文档（留档 / 记忆 / 下载文件）、Claude 会话里抽出的决策 / 结论 / 待办、每日工作聊天（飞书 / 微信 / 钉钉）抽出的待办 / 决策 / 等我回复（来源 chats-YYYY-MM-DD）。查业务话题、找历史决定时先用它。",
 		InputSchema: schema([]string{"query"}, map[string]string{
 			"query": "关键词，空格分隔多个词取交集；每词 ≥3 字节（中文 1 字即 3 字节）",
-			"kind":  "限定节点类型：func method struct interface route table doc session decision conclusion todo",
+			"kind":  "限定节点类型：func method struct interface route table doc session decision conclusion todo chatitem（每日聊天条目）",
 			"repo":  "按来源前缀限定，如 v5-ai-chat、nova-、dev-notes、sess:（只查会话）",
 			"limit": "最多返回几条，默认 20"}),
 		run: func(q query.Q, a args) (string, error) { return q.Search(a.Query, a.Kind, a.Repo, a.Limit) }},

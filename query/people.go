@@ -183,18 +183,24 @@ func (q Q) describe(id string, mentionLimit int) (string, error) {
 	writeGrouped(&b, in, inLabel, names)
 
 	var total int
-	if err := q.DB.QueryRow(`SELECT COUNT(*) FROM edges WHERE dst = ? AND kind = 'MENTIONS'`, id).Scan(&total); err != nil {
+	// JOIN nodes：重建文档 / 会话后残留的悬空边不计数，与下面列出的条目口径一致
+	if err := q.DB.QueryRow(`SELECT COUNT(*) FROM edges e JOIN nodes n ON n.id = e.src WHERE e.dst = ? AND e.kind = 'MENTIONS'`, id).Scan(&total); err != nil {
 		return "", err
 	}
 	if total > 0 && mentionLimit > 0 {
-		rows, err := q.DB.Query(`SELECT n.kind, n.file, n.line, n.text FROM edges e JOIN nodes n ON n.id = e.src
-			WHERE e.dst = ? AND e.kind = 'MENTIONS'
-			ORDER BY CASE n.kind WHEN 'decision' THEN 0 WHEN 'todo' THEN 1 WHEN 'conclusion' THEN 2 ELSE 3 END, n.id DESC LIMIT ?`, id, mentionLimit)
+		// 最近 4 条聊天条目（id 含日期，倒序即最新）排最前：会话决策多的人，聊天条目否则永远挤不进前 N 条
+		rows, err := q.DB.Query(`SELECT kind, file, line, text FROM (
+				SELECT n.id, n.kind, n.file, n.line, n.text,
+					ROW_NUMBER() OVER (PARTITION BY n.kind = 'chatitem' ORDER BY n.id DESC) AS rn
+				FROM edges e JOIN nodes n ON n.id = e.src
+				WHERE e.dst = ? AND e.kind = 'MENTIONS')
+			ORDER BY CASE WHEN kind = 'chatitem' AND rn <= 4 THEN 0 WHEN kind = 'decision' THEN 1 WHEN kind = 'todo' THEN 2
+				WHEN kind = 'conclusion' THEN 3 WHEN kind = 'chatitem' THEN 4 ELSE 5 END, id DESC LIMIT ?`, id, mentionLimit)
 		if err != nil {
 			return "", err
 		}
 		defer rows.Close()
-		fmt.Fprintf(&b, "  提到的会话 / 文档（共 %d，列 %d；全部用 kg_docs_for %s）：\n", total, min(total, mentionLimit), id)
+		fmt.Fprintf(&b, "  提到的会话 / 聊天 / 文档（共 %d，列 %d；全部用 kg_docs_for %s）：\n", total, min(total, mentionLimit), id)
 		for rows.Next() {
 			var k, f, t string
 			var line int

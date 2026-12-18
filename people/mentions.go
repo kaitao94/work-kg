@@ -57,7 +57,7 @@ func Mentions(db *sql.DB, f *File) ([]store.Edge, error) {
 				var line int
 				if err := rows.Scan(&id, &file, &line); err != nil {
 					rows.Close()
-					return nil, err
+					return nil, fmt.Errorf("mentions %s scan: %w", t, err)
 				}
 				if seen[id] {
 					continue
@@ -70,7 +70,7 @@ func Mentions(db *sql.DB, f *File) ([]store.Edge, error) {
 				out = append(out, store.Edge{Src: id, Dst: PPerson + pid, Kind: "MENTIONS", Evidence: ev})
 			}
 			if err := rows.Close(); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("mentions %s close: %w", t, err)
 			}
 		}
 	}

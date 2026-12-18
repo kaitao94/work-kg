@@ -190,7 +190,14 @@ func Collect(ctx context.Context, f *File, o CollectOptions) ([]store.Edge, *Rep
 			edges = append(edges, toEdges(m, rep, rv, PRepo+r.ID, "REVIEWS", "评审 %d 个 PR，最近 %s"+window)...)
 		}
 	}
-	if o.Feishu {
+	hasFeishuTool := false
+	for _, t := range f.Tools {
+		hasFeishuTool = hasFeishuTool || t.ID == "feishu"
+	}
+	if o.Feishu && !hasFeishuTool {
+		rep.Problems = append(rep.Problems, "YAML 里没有 id 为 feishu 的工具，open_id 边会悬空；已跳过飞书采集")
+	}
+	if o.Feishu && hasFeishuTool {
 		for _, p := range f.People {
 			// 只按中文姓名查：英文名 / 登录名不是飞书显示名，且 feishu-gw 对带空格的参数会解析错
 			if p.FeishuID != "" || !hasCJK(p.Name) {

@@ -8,6 +8,7 @@
 //	table:<表名>                  数据库表（小写）
 //	doc:<相对路径>                文档文件
 //	decision:<会话>:<序号>        会话里抽出的决策/结论
+//	chat:<日期>:<会话哈希8位>:<序号>  每日聊天抽出的条目（kind=chatitem，来源 chats-<日期>）
 package store
 
 import (

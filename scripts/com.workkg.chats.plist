@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  每日聊天：工作日（周一到周五）8:30 跑 kg chats -since-last（周一会补周末）。
+  路径按本机写死（2026-12-18 用 which 查的）：feishu-gw 在 ~/.local/bin（Python 脚本，需要 python3 所在目录），gh 在 /opt/homebrew/bin。
+  启用（模板只是文件，不会自动加载）：
+    mkdir -p ~/.local/share/work-kg/chats
+    cp scripts/com.workkg.chats.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.workkg.chats.plist
+  停用：launchctl bootout gui/$(id -u)/com.workkg.chats
+  机器在 8:30 睡眠时，launchd 会在唤醒后补跑一次；漏跑多天由 -since-last 补（最多 7 天）。
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.workkg.chats</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/likaitao/Documents/ihealth/go/MyVitals/work-kg/bin/kg</string>
+		<string>chats</string>
+		<string>-since-last</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/likaitao/Documents/ihealth/go/MyVitals/work-kg</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/Users/likaitao/.local/bin:/opt/homebrew/bin:/Library/Frameworks/Python.framework/Versions/3.13/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>HOME</key>
+		<string>/Users/likaitao</string>
+	</dict>
+	<key>StartCalendarInterval</key>
+	<array>
+		<dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>8</integer><key>Minute</key><integer>30</integer></dict>
+		<dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>8</integer><key>Minute</key><integer>30</integer></dict>
+		<dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>8</integer><key>Minute</key><integer>30</integer></dict>
+		<dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>8</integer><key>Minute</key><integer>30</integer></dict>
+		<dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>8</integer><key>Minute</key><integer>30</integer></dict>
+	</array>
+	<key>StandardOutPath</key>
+	<string>/Users/likaitao/.local/share/work-kg/chats/run.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/likaitao/.local/share/work-kg/chats/run.log</string>
+	<key>RunAtLoad</key>
+	<false/>
+</dict>
+</plist>

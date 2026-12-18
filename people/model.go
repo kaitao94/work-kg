@@ -28,6 +28,8 @@ type File struct {
 	Repos    []Repo    `yaml:"repos"`
 	Howtos   []Howto   `yaml:"howtos"`
 	Ignore   []string  `yaml:"ignore"` // 采集时不当人看的身份（测试机、构建机、AI 账号）；app/ 前缀与 [bot] 后缀已内置
+	// ChatIgnore 是每日聊天抽取不读的会话，按会话名或 chat_id 精确匹配；机器人单聊与「全员群」已内置排除
+	ChatIgnore []string `yaml:"chat_ignore"`
 }
 
 // Person 是一个人。Role / ReportsTo 只有用户确认过才写，Confidence 标「确认」或「推断」。
@@ -211,6 +213,26 @@ func Build(f *File) ([]store.Node, []store.Edge, error) {
 	if f.Me != "" {
 		ref(PPerson, f.Me, "me")
 	}
+	// 同一别名（含 ignore 名单）归到两个身份会让采集把提交记错人，直接报错
+	owner := map[string]string{}
+	claim := func(alias, who string) {
+		if alias == "" {
+			return
+		}
+		k := AliasKey(alias)
+		if prev, ok := owner[k]; ok && prev != who {
+			errs = append(errs, fmt.Sprintf("别名「%s」同时属于 %s 和 %s", alias, prev, who))
+		}
+		owner[k] = who
+	}
+	for _, p := range f.People {
+		for _, a := range append(append([]string{p.ID, p.Name}, p.Aliases...), p.GitHub...) {
+			claim(a, PPerson+p.ID)
+		}
+	}
+	for _, ig := range f.Ignore {
+		claim(ig, "ignore")
+	}
 
 	var nodes []store.Node
 	var edges []store.Edge
@@ -263,8 +285,16 @@ func Build(f *File) ([]store.Node, []store.Edge, error) {
 			}
 			edge(id, ref(PTool, r, id+".reach"), "REACH_VIA", ev)
 		}
+		// 边主键是 (src,dst,kind)：同一产品线的多个角色合成一条，否则后写的被静默丢掉
+		roles, order := map[string][]string{}, []string{}
 		for _, r := range p.Products {
-			edge(id, ref(PProduct, r.Product, id+".products"), "ROLE_IN", orDash(r.As))
+			if _, ok := roles[r.Product]; !ok {
+				order = append(order, r.Product)
+			}
+			roles[r.Product] = append(roles[r.Product], orDash(r.As))
+		}
+		for _, prod := range order {
+			edge(id, ref(PProduct, prod, id+".products"), "ROLE_IN", strings.Join(roles[prod], "、"))
 		}
 		seen := map[string]bool{}
 		for _, a := range append(append([]string{p.ID, p.Name}, p.Aliases...), p.GitHub...) {

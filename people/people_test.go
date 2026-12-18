@@ -108,6 +108,16 @@ func TestBuild_RejectsBadRefs(t *testing.T) {
 			t.Errorf("错误里应点名 %s: %v", want, err)
 		}
 	}
+	clash := strings.Replace(sample, "aliases: [雨蕾, yy]", "aliases: [雨蕾, yy, Lei Bao]", 1)
+	if _, _, err := Build(mustParse(t, clash)); err == nil || !strings.Contains(err.Error(), "别名「Lei Bao」同时属于") {
+		t.Errorf("两人共用别名应报错: %v", err)
+	}
+	two := strings.Replace(sample, "products: [{product: v5a, as: console}]", "products: [{product: v5a, as: console}, {product: v5a, as: 评审}]", 1)
+	if _, es, err := Build(mustParse(t, two)); err != nil {
+		t.Fatal(err)
+	} else if e := hasEdge(es, "person:yulei", "product:v5a", "ROLE_IN"); e == nil || e.Evidence != "console、评审" {
+		t.Errorf("同产品线多角色应合并: %+v", e)
+	}
 	dup := sample + "  - {id: sql, name: 重复}\n"
 	if _, _, err := Build(mustParse(t, dup)); err == nil || !strings.Contains(err.Error(), "重复 id howto:sql") {
 		t.Errorf("重复 id 应报错: %v", err)
@@ -213,6 +223,11 @@ func TestCollect_FeishuOnlyUniqueHit(t *testing.T) {
 	}
 	if len(rep.Problems) != 2 {
 		t.Errorf("重名与查不到都应报问题: %v", rep.Problems)
+	}
+	f.Tools = f.Tools[1:] // 去掉 feishu 工具
+	edges, rep = Collect(context.Background(), f, CollectOptions{Run: run, Feishu: true})
+	if len(edges) != 0 || len(rep.Problems) != 1 {
+		t.Errorf("没有 feishu 工具时应跳过并报一条问题: edges=%d problems=%v", len(edges), rep.Problems)
 	}
 }
 

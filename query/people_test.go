@@ -1,6 +1,7 @@
 package query_test
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -135,4 +136,28 @@ func TestNode_ShowsPeopleEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustContain(t, got, "REPORTS_TO person:baolei", "MENTIONS")
+}
+
+func TestWho_RecentChatItemsNotCrowdedOut(t *testing.T) {
+	q := peopleFixture(t)
+	st := &store.Store{DB: q.DB}
+	var nodes []store.Node
+	var edges []store.Edge
+	for i := 0; i < 15; i++ { // 会话决策多于 kg_who 的 12 条上限
+		id := fmt.Sprintf("decision:s2:%02d", i)
+		nodes = append(nodes, store.Node{ID: id, Kind: "decision", Name: "x", File: "/s2.jsonl", Line: i + 1, Text: fmt.Sprintf("决策 %d 交家丽", i)})
+		edges = append(edges, store.Edge{Src: id, Dst: "person:jiali", Kind: "MENTIONS"})
+	}
+	if err := st.Replace("sess:s2", nodes, edges); err != nil {
+		t.Fatal(err)
+	}
+	chat := []store.Node{{ID: "chat:2026-12-17:abcd1234:0", Kind: "chatitem", Name: "单聊", File: "https://applink/x", Text: "【等我回复】家丽等我确认卡片字段"}}
+	if err := st.Replace("chats-2026-12-17", chat, []store.Edge{{Src: chat[0].ID, Dst: "person:jiali", Kind: "MENTIONS"}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := q.Who("家丽")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, got, "共 17，列 12", "[chatitem] 【等我回复】家丽等我确认卡片字段")
 }

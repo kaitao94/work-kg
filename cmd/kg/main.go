@@ -4,6 +4,7 @@
 //	kg docs  [-config 路径] [-repo 来源名]  文档来源入图（依赖代码节点做字典，先跑 index）
 //	kg sessions [-limit N] [-match 子串] [-dry]  Claude 会话抽决策/结论/待办入图（调网关，按文件大小+mtime 缓存）
 //	kg people [-collect] [-feishu]       人物 / 工具 / 账号 / 流程入图（YAML 真值）；-collect 加采 git 提交与 GitHub PR，-feishu 查 open_id
+//	kg chats [-date D] [-since-last] [-dry]  每日聊天（飞书 + 收件箱）抽待办 / 决策 / 等我回复入图并写日报（调网关，按内容哈希缓存）
 //	kg mcp                                MCP stdio 服务（给 Claude Code 注册用）
 //	kg stats                              打印各来源节点/边数量
 //	kg sql "<SELECT ...>"                 调试用只读查询
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kaitao94/work-kg/chats"
 	"github.com/kaitao94/work-kg/docs"
 	"github.com/kaitao94/work-kg/gocode"
 	"github.com/kaitao94/work-kg/mcp"
@@ -39,6 +41,16 @@ type Config struct {
 	ToTextPy    string        `json:"totext_py"` // tools/totext.py 绝对路径；空则按可执行文件位置推
 	Sessions    SessConf      `json:"sessions"`
 	PeopleFile  string        `json:"people_file"` // 人物 / 工具 / 流程真值 YAML；空 = ~/.config/work-kg/people.yaml
+	Chats       ChatsConf     `json:"chats"`
+}
+
+// ChatsConf 是每日聊天的配置；全部可省略。
+type ChatsConf struct {
+	Inbox       string `json:"inbox"`       // 微信 / 钉钉收件箱，默认 ~/Documents/work-kg-inbox
+	TopicsDir   string `json:"topics_dir"`  // 关联在途工作用的话题根目录，默认 docs 里名为 dev-notes 的来源目录
+	ReportDir   string `json:"report_dir"`  // 日报目录，默认 <topics_dir>/每日聊天
+	DataDir     string `json:"data_dir"`    // 状态 / 缓存目录，默认 <图库目录>/chats
+	Concurrency int    `json:"concurrency"` // 并发拉取 / 抽取数，默认 4
 }
 
 // SessConf 是会话抽取的配置。
@@ -96,9 +108,11 @@ func main() {
 	only := fs.String("repo", "", "只重建这一个仓")
 	limit := fs.Int("limit", 0, "sessions: 最多处理几个会话（0 = 不限）")
 	match := fs.String("match", "", "sessions: 只处理路径或首条消息含此子串的会话")
-	dry := fs.Bool("dry", false, "sessions: 只统计要发多少字，不调用模型")
+	dry := fs.Bool("dry", false, "sessions / chats: 只统计要发多少字 / 多少消息，不调用模型、不写库")
 	collect := fs.Bool("collect", false, "people: 采集 git 提交与 GitHub PR 作者 / 评审人")
 	feishu := fs.Bool("feishu", false, "people: 用 feishu-gw 按姓名查 open_id（只收唯一命中）")
+	date := fs.String("date", "", "chats: 处理哪一天 YYYY-MM-DD（默认昨天）")
+	sinceLast := fs.Bool("since-last", false, "chats: 从上次成功日期的下一天补到昨天（最多 7 天）")
 	_ = fs.Parse(os.Args[2:])
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
@@ -117,6 +131,8 @@ func main() {
 		err = runSessions(cfg, st, *limit, *match, *dry)
 	case "people":
 		err = runPeople(cfg, st, *collect, *feishu)
+	case "chats":
+		err = runChats(cfg, st, *date, *sinceLast, *dry)
 	case "mcp":
 		err = mcp.Serve(query.Q{DB: st.DB}, os.Stdin, os.Stdout)
 	case "stats":
@@ -219,8 +235,14 @@ func runDocs(cfg *Config, st *store.Store, only string) error {
 	if err != nil {
 		return fmt.Errorf("load dict: %w", err)
 	}
+	inbox := chatsInbox(cfg)
 	for _, src := range cfg.Docs {
 		if only != "" && src.Name != only {
+			continue
+		}
+		src, skip := excludeInbox(src, inbox)
+		if skip {
+			fmt.Printf("%-14s 跳过：来源目录就是聊天收件箱 %s\n", src.Name, inbox)
 			continue
 		}
 		t0 := time.Now()
@@ -249,11 +271,15 @@ const (
 	srcFeishu   = "people-feishu"
 )
 
-func runPeople(cfg *Config, st *store.Store, collect, feishu bool) error {
-	path := cfg.PeopleFile
-	if path == "" {
-		path = filepath.Join(filepath.Dir(defaultConfigPath()), "people.yaml")
+func peopleFile(cfg *Config) string {
+	if cfg.PeopleFile != "" {
+		return cfg.PeopleFile
 	}
+	return filepath.Join(filepath.Dir(defaultConfigPath()), "people.yaml")
+}
+
+func runPeople(cfg *Config, st *store.Store, collect, feishu bool) error {
+	path := peopleFile(cfg)
 	f, err := people.Load(path)
 	if err != nil {
 		return err
@@ -451,6 +477,173 @@ func runSessions(cfg *Config, st *store.Store, limit int, match string, dry bool
 	cost := float64(usage.Input)/1e6*priceIn + float64(usage.Output)/1e6*priceOut
 	fmt.Printf("sessions=%d cached=%d failed=%d chunks=%d chars=%d items=%d calls=%d in_tok=%d out_tok=%d cost_usd=%.2f\n",
 		done, cached, failed, totalChunks, totalChars, totalItems, usage.Calls, usage.Input, usage.Output, cost)
+	return nil
+}
+
+// chatsInbox 是聊天收件箱目录（微信 / 钉钉粘贴的聊天全文）：runChats 读它，runDocs 必须避开它。
+func chatsInbox(cfg *Config) string {
+	if cfg.Chats.Inbox != "" {
+		return cfg.Chats.Inbox
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Documents", "work-kg-inbox")
+}
+
+// excludeInbox：收件箱若在文档来源目录之下，把它的相对路径追加进 Exclude，聊天全文不进 doc 节点。
+// 来源目录就是收件箱时返回 skip=true。不改调用方传进来的 Exclude 切片。
+func excludeInbox(src docs.Source, inbox string) (docs.Source, bool) {
+	if inbox == "" || src.Dir == "" {
+		return src, false
+	}
+	rel, err := filepath.Rel(filepath.Clean(src.Dir), filepath.Clean(inbox))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return src, false
+	}
+	if rel == "." {
+		return src, true
+	}
+	src.Exclude = append(append([]string(nil), src.Exclude...), rel)
+	return src, false
+}
+
+func runChats(cfg *Config, st *store.Store, date string, sinceLast, dry bool) error {
+	cc := cfg.Chats
+	cc.Inbox = chatsInbox(cfg)
+	if cc.TopicsDir == "" {
+		for _, d := range cfg.Docs {
+			if d.Name == "dev-notes" {
+				cc.TopicsDir = d.Dir
+			}
+		}
+	}
+	if cc.ReportDir == "" && cc.TopicsDir != "" {
+		cc.ReportDir = filepath.Join(cc.TopicsDir, "每日聊天")
+	}
+	if cc.ReportDir == "" {
+		return fmt.Errorf("config.json 里既没有 chats.report_dir，也没有名为 dev-notes 的 docs 来源，不知道日报写哪")
+	}
+	if cc.DataDir == "" {
+		cc.DataDir = filepath.Join(filepath.Dir(cfg.DB), "chats")
+	}
+	statePath := filepath.Join(cc.DataDir, "state.json")
+	loc := chats.Location()
+
+	var days []string
+	switch {
+	case date != "":
+		if _, _, err := chats.DayWindow(date, loc); err != nil {
+			return err
+		}
+		days = []string{date}
+	case sinceLast:
+		s, err := chats.LoadState(statePath)
+		if err != nil {
+			return err
+		}
+		ds, skipped, err := chats.SinceLast(s.LastSuccess, time.Now(), loc, chats.MaxCatchUpDays)
+		if err != nil {
+			return err
+		}
+		if len(skipped) > 0 {
+			fmt.Printf("漏跑超过 %d 天，跳过 %s ~ %s（需要时用 -date 单独补）\n", chats.MaxCatchUpDays, skipped[0], skipped[len(skipped)-1])
+		}
+		days = ds
+	default:
+		days = []string{chats.Yesterday(time.Now(), loc)}
+	}
+	if len(days) == 0 {
+		fmt.Println("chats: 已是最新，无需补跑")
+		return nil
+	}
+
+	f, err := people.Load(peopleFile(cfg))
+	if err != nil {
+		return err
+	}
+	r := &chats.Runner{
+		People: f, Feishu: chats.FeishuGW{Loc: loc}, PRs: chats.GhPR{}, Store: st, Loc: loc,
+		InboxDir: cc.Inbox, ReportDir: cc.ReportDir, TopicsDir: cc.TopicsDir,
+		CachePath: filepath.Join(cc.DataDir, "cache.json"), Concurrency: cc.Concurrency, Dry: dry, Out: os.Stdout,
+	}
+	if !dry {
+		model := cfg.Sessions.Model
+		if model == "" {
+			model = "claude-opus-5-5"
+		}
+		env, err := sessions.LoadEnv(cfg.Sessions.ClaudeEnv, "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
+		if err != nil {
+			return err
+		}
+		r.Extractor = chats.ModelExtractor{
+			X:  sessions.NewExtractor(env["ANTHROPIC_BASE_URL"], env["ANTHROPIC_AUTH_TOKEN"], model),
+			Me: chats.MeDescription(f),
+		}
+	}
+
+	state, err := chats.LoadState(statePath)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
+	defer cancel()
+	// 是否推进状态见 chats.ShouldAdvance。-since-last 超上限放弃的日子视为已放弃，从 days[0] 起算。
+	today := chats.Today(time.Now(), loc)
+	expect := ""
+	if state.LastSuccess != "" {
+		expect = chats.NextDay(state.LastSuccess)
+	}
+	if sinceLast {
+		expect = days[0]
+	}
+	advance, failedDays := true, 0
+	for _, d := range days {
+		fmt.Printf("== %s\n", d)
+		res, err := r.RunDay(ctx, d)
+		if err != nil {
+			fmt.Printf("  失败：%v\n", err)
+			advance = false
+			failedDays++
+			continue
+		}
+		if dry {
+			fmt.Printf("  飞书会话=%d 消息=%d 收件箱文件=%d\n", res.FeishuConvs, res.FeishuMsgs, res.InboxFiles)
+			for _, n := range res.Notes {
+				fmt.Println("  note:", n)
+			}
+			continue
+		}
+		var kinds []string
+		for _, k := range []string{"waiting", "todo", "decision", "conclusion", "question"} {
+			kinds = append(kinds, fmt.Sprintf("%s=%d", k, res.ByKind[k]))
+		}
+		fmt.Printf("  飞书会话=%d 消息=%d 收件箱文件=%d 抽取=%d 缓存命中=%d 失败=%d 条目：%s\n  日报：%s\n",
+			res.FeishuConvs, res.FeishuMsgs, res.InboxFiles, res.Extracted, res.Cached, res.Failed, strings.Join(kinds, " "), res.ReportPath)
+		for _, n := range res.Notes {
+			fmt.Println("  note:", n)
+		}
+		ok, note := chats.ShouldAdvance(d, expect, today, res.Failed == 0, advance)
+		if note != "" {
+			fmt.Println("  " + note)
+		}
+		if res.Failed > 0 {
+			advance = false // 有会话失败：不推进状态，下次 -since-last 重跑这天（成功的会话走缓存不再花钱）
+			failedDays++
+			continue
+		}
+		if ok {
+			state.LastSuccess, expect = d, chats.NextDay(d)
+			if err := chats.SaveState(statePath, state); err != nil {
+				return fmt.Errorf("写状态: %w", err)
+			}
+		}
+	}
+	u := r.Usage
+	cost := float64(u.Input)/1e6*priceIn + float64(u.Output)/1e6*priceOut
+	fmt.Printf("chats days=%d failed_days=%d calls=%d in_tok=%d out_tok=%d cost_usd=%.2f last_success=%s\n",
+		len(days), failedDays, u.Calls, u.Input, u.Output, cost, state.LastSuccess)
+	if failedDays > 0 {
+		return fmt.Errorf("%d 天未完整处理，见上方 note", failedDays)
+	}
 	return nil
 }
 

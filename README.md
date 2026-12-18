@@ -1,6 +1,6 @@
 # work-kg
 
-把多仓 Go 后端、仓外散落文档、Claude Code 会话记录建成一张本机知识图谱，经 MCP 给 Claude Code 查。
+把多仓 Go 后端、仓外散落文档、Claude Code 会话记录、每日工作聊天建成一张本机知识图谱，经 MCP 给 Claude Code 查。
 
 ```
 Go 仓 ──go/packages+go/types──> 函数/方法/接口/路由/表 ─┐
@@ -40,7 +40,7 @@ feishu-gw user search ─────> person -IDENTITY-> tool:feishu（只收�
 ```
 
 ```bash
-bin/kg people                 # YAML 入图 + 重算「被提到」（秒级）
+bin/kg people                 # YAML 入图 + 重算「被提到」（秒级）；重跑 docs / sessions 后也要跑一次
 bin/kg people -collect        # 加采 git 提交与 GitHub PR 作者 / 评审人，输出对不上人的身份供补别名
 bin/kg people -feishu         # 按中文姓名查飞书 open_id
 ```
@@ -50,7 +50,38 @@ bin/kg people -feishu         # 按中文姓名查飞书 open_id
 - `kg_who 名字|别名|GitHub 登录名|角色词`：联系方式、群、产品线角色、仓活动、账号、相关流程、提到他的决策
 - `kg_howto 关键词`：流程步骤与涉及的人 / 工具 / 账号 / 环境；也能查单个工具或账号的权限规则
 
+## 每日聊天
+
+```
+飞书（feishu-gw，用户身份）─┐
+                            ├─> 会话×日 精简稿 ──Claude 抽取（内容哈希缓存）──> 等我回复 / 待办 / 决策 / 结论 / 未决问题
+收件箱 txt/md（微信、钉钉）──┘                                                   │
+                                          ┌──────────────────────────────────────┤
+                                          v                                      v
+                   图：chats-YYYY-MM-DD（kind=chatitem，-MENTIONS-> person / repo）  日报：dev-notes/每日聊天/YYYY-MM-DD.md
+                                                                                 （PR 状态走 gh、话题链到 台账.md / README.md）
+```
+
+```bash
+bin/kg chats -date 2026-12-17 -dry   # 只列要读的会话与消息条数，不调模型、不写库、不动收件箱
+bin/kg chats                         # 处理昨天（Asia/Shanghai）
+bin/kg chats -since-last             # 从上次成功日期的下一天补到昨天（最多 7 天，更早的提示用 -date 补）
+```
+
+- **飞书**：当天有消息的会话都读；排除机器人单聊、「全员群」、people.yaml 的 `chat_ignore`（会话名或 chat_id）；
+  当天全是机器人消息的会话不调模型；单会话单日超过 400 条只读最近 400 条并在日报备注
+- **收件箱** `~/Documents/work-kg-inbox/`：txt / md 一个文件一个会话，文件名即会话名（`2026-12-17-微信-张三.txt`），
+  有日期归那天、没有归修改日；处理成功移到 `done/<日期>/`（重跑同一天仍会读）。png / jpg 只在日报列「待人工转文字」，列完同样移到 `done/<日期>/`；
+  与已归档文件重名的不处理，日报提示改名后重跑。收件箱不会被 `kg docs` 收成文档（即使它在某个 docs 来源目录之下）
+- **不存聊天全文**：图里与日报里只有抽取条目 + 会话名 + 日期 + 原消息链接；抽取缓存（`~/.local/share/work-kg/chats/cache.json`）也只存条目与失败计数；缓存键含模型名，换模型会重抽
+- **状态**：`~/.local/share/work-kg/chats/state.json` 的 `last_success` 只按日期连续推进，某天有会话失败就停在前一天，下次重跑（成功的会话走缓存）；
+  同一会话同一天连续失败 3 次后跳过（日报备注「连续失败已跳过」），不再挡推进；`-date` 跑今天或以后的日子不推进（当天没过完）
+- **定时**：`scripts/com.workkg.chats.plist`（工作日 8:30，日志 `~/.local/share/work-kg/chats/run.log`），启用方法见文件头注释
+- 可选配置 config.json `chats`：`inbox` `topics_dir`（默认 docs 里的 dev-notes）`report_dir` `data_dir` `concurrency`；模型与网关沿用 `sessions`
+
 ## 已知缺口
+
+- 每日聊天：截图不 OCR；「等我回复」靠模型读上下文判断，我在别的会话里回过的它看不到；只写 `#N` 的 PR 要会话里恰好出现一个仓才查状态
 
 - 中间件对路由的影响不建模：改 auth 中间件里的调用，`kg_impact` 只报直接路由
 - 经反射 / 函数值 / 内联 FuncLit 注册的处理函数看不到

@@ -36,6 +36,9 @@ func NewExtractor(baseURL, authToken, model string) *Extractor {
 	return &Extractor{client: c, model: model}
 }
 
+// Model 返回调用的模型名（聊天抽取的缓存键要带上它，换模型后旧缓存失效）。
+func (e *Extractor) Model() string { return e.model }
+
 const systemPrompt = `你在整理一位后端工程师与 AI 编码助手的工作会话记录，抽出以后还用得上的知识，供日后按话题检索。
 
 只抽三类：
@@ -74,16 +77,32 @@ var itemsSchema = map[string]any{
 
 // Extract 对一段精简稿调用一次模型，返回结构化条目。
 func (e *Extractor) Extract(ctx context.Context, chunk string, u *Usage) ([]Item, error) {
+	raw, err := e.JSON(ctx, systemPrompt, "会话记录如下：\n\n"+chunk, itemsSchema, u)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Items []Item `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("parse output: %w", err)
+	}
+	return out.Items, nil
+}
+
+// JSON 发一次结构化输出调用（低 effort），返回模型给出的 JSON 文本并累计用量。
+// 会话抽取与每日聊天抽取共用这一个客户端与错误处理。
+func (e *Extractor) JSON(ctx context.Context, system, user string, schema map[string]any, u *Usage) ([]byte, error) {
 	resp, err := e.client.Messages.New(ctx, anthropic.MessageNewParams{
 		Model:     anthropic.Model(e.model),
 		MaxTokens: 16000,
-		System:    []anthropic.TextBlockParam{{Text: systemPrompt}},
+		System:    []anthropic.TextBlockParam{{Text: system}},
 		OutputConfig: anthropic.OutputConfigParam{
 			Effort: anthropic.OutputConfigEffortLow, // 抽取是阅读整理，不需要深推理
-			Format: anthropic.JSONOutputFormatParam{Schema: itemsSchema},
+			Format: anthropic.JSONOutputFormatParam{Schema: schema},
 		},
 		Messages: []anthropic.MessageParam{
-			anthropic.NewUserMessage(anthropic.NewTextBlock("会话记录如下：\n\n" + chunk)),
+			anthropic.NewUserMessage(anthropic.NewTextBlock(user)),
 		},
 	})
 	if err != nil {
@@ -108,11 +127,5 @@ func (e *Extractor) Extract(ctx context.Context, chunk string, u *Usage) ([]Item
 			b.WriteString(t.Text)
 		}
 	}
-	var out struct {
-		Items []Item `json:"items"`
-	}
-	if err := json.Unmarshal([]byte(b.String()), &out); err != nil {
-		return nil, fmt.Errorf("parse output: %w", err)
-	}
-	return out.Items, nil
+	return []byte(b.String()), nil
 }
