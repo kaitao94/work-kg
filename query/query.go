@@ -197,7 +197,7 @@ func (q Q) Node(name string) (string, error) {
 	} else {
 		fmt.Fprintf(&b, "%s [%s] %s %s\n%s\n", id, kind, repo, loc(file, line), oneLine(text, 600))
 	}
-	all := []string{"CALLS", "HANDLES", "CROSS_HTTP", "HTTP_CALL", "IMPLEMENTS", "USES_TABLE", "MENTIONS", "DECIDED_IN"}
+	all := append([]string{"CALLS", "HANDLES", "CROSS_HTTP", "HTTP_CALL", "IMPLEMENTS", "USES_TABLE", "MENTIONS", "DECIDED_IN"}, PeopleEdgeKinds...)
 	out, err := q.rels(id, false, all...)
 	if err != nil {
 		return "", err

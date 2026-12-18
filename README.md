@@ -27,7 +27,28 @@ bin/kg sessions -limit 20     # 会话抽取（调模型，有花费）
 claude mcp add --scope user work-kg -- "$PWD/bin/kg" mcp
 ```
 
-MCP 工具：`kg_search` `kg_node` `kg_callers` `kg_callees` `kg_route` `kg_table` `kg_impact` `kg_docs_for`。
+MCP 工具：`kg_search` `kg_node` `kg_callers` `kg_callees` `kg_route` `kg_table` `kg_impact` `kg_docs_for` `kg_who` `kg_howto`。
+
+## 协作层（人 · 工具 · 账号 · 流程）
+
+```
+people.yaml（人工真值）──> person / tool / channel / account / env / product / repo / howto
+                              REPORTS_TO REACH_VIA ROLE_IN MEMBER_OF OWNS ACCESS INVOLVES …
+git log + gh pr list ──采集──> person -COMMITS / AUTHORED_PR / REVIEWS-> repo（带次数与最近一条）
+feishu-gw user search ─────> person -IDENTITY-> tool:feishu（只收唯一命中）
+文档 / 会话正文找人名 ──────> doc|decision -MENTIONS-> person
+```
+
+```bash
+bin/kg people                 # YAML 入图 + 重算「被提到」（秒级）
+bin/kg people -collect        # 加采 git 提交与 GitHub PR 作者 / 评审人，输出对不上人的身份供补别名
+bin/kg people -feishu         # 按中文姓名查飞书 open_id
+```
+
+- YAML 默认 `~/.config/work-kg/people.yaml`（可在 config.json 设 `people_file`），未知键名、拼错的 id 引用都会报错且不入图
+- 角色、汇报关系只认 YAML；采集结果在查询里标「（采集）」，三个来源（people / people-collect / people-feishu）各自整体替换
+- `kg_who 名字|别名|GitHub 登录名|角色词`：联系方式、群、产品线角色、仓活动、账号、相关流程、提到他的决策
+- `kg_howto 关键词`：流程步骤与涉及的人 / 工具 / 账号 / 环境；也能查单个工具或账号的权限规则
 
 ## 已知缺口
 

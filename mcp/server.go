@@ -57,6 +57,9 @@ func schema(required []string, props map[string]string) map[string]any {
 		}
 		p[k] = map[string]any{"type": typ, "description": desc}
 	}
+	if required == nil {
+		required = []string{} // 序列化成 [] 而不是 null，部分 MCP 客户端不收 null
+	}
 	return map[string]any{"type": "object", "properties": p, "required": required}
 }
 
@@ -91,6 +94,12 @@ var tools = []tool{
 	{Name: "kg_docs_for", Description: "哪些文档、会话决策 / 结论 / 待办提到了这个表、路由或方法，附原文位置（会话给 jsonl 路径:行号）。",
 		InputSchema: schema([]string{"name"}, map[string]string{"name": nameDesc + "，或 table:<表名>"}),
 		run:         func(q query.Q, a args) (string, error) { return q.DocsFor(a.Name) }},
+	{Name: "kg_who", Description: "查人：角色、汇报关系、首选沟通渠道（飞书 / 微信 / 钉钉）与飞书 open_id、所在群、负责的产品线、在哪些仓提交 / 评审（按次数）、持有的账号、涉及的流程、会话里提到他的决策。要联系某人、找 PR 评审人、问「谁负责 X」前先用。不带参数列全部人；给角色词（如 产品、测试）列候选。",
+		InputSchema: schema(nil, map[string]string{"name": "姓名、别名、GitHub 登录名或角色关键词；留空列全部"}),
+		run:         func(q query.Q, a args) (string, error) { return q.Who(a.Name) }},
+	{Name: "kg_howto", Description: "查一件常做的事怎么办（步骤、找谁、用哪个工具 / 账号 / 环境），或一个工具 / 账号 / 环境 / 产品线 / 群 / 仓的用法与权限规则（如 AWS 账号读写边界、飞书能否自动发）。不带参数列目录。",
+		InputSchema: schema(nil, map[string]string{"query": "事情或对象的关键词，空格分隔取交集，如 正式库 SQL、aws、vela 测试服；留空列目录"}),
+		run:         func(q query.Q, a args) (string, error) { return q.Howto(a.Query) }},
 }
 
 // Serve 读 r 写 w，直到 r 结束。日志写 stderr（stdout 只能放协议帧）。

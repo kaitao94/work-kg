@@ -3,6 +3,7 @@
 //	kg index [-config 路径] [-repo 名]   按配置抽取各仓 Go 代码入图，再做跨服务连线
 //	kg docs  [-config 路径] [-repo 来源名]  文档来源入图（依赖代码节点做字典，先跑 index）
 //	kg sessions [-limit N] [-match 子串] [-dry]  Claude 会话抽决策/结论/待办入图（调网关，按文件大小+mtime 缓存）
+//	kg people [-collect] [-feishu]       人物 / 工具 / 账号 / 流程入图（YAML 真值）；-collect 加采 git 提交与 GitHub PR，-feishu 查 open_id
 //	kg mcp                                MCP stdio 服务（给 Claude Code 注册用）
 //	kg stats                              打印各来源节点/边数量
 //	kg sql "<SELECT ...>"                 调试用只读查询
@@ -15,12 +16,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/kaitao94/work-kg/docs"
 	"github.com/kaitao94/work-kg/gocode"
 	"github.com/kaitao94/work-kg/mcp"
+	"github.com/kaitao94/work-kg/people"
 	"github.com/kaitao94/work-kg/query"
 	"github.com/kaitao94/work-kg/sessions"
 	"github.com/kaitao94/work-kg/store"
@@ -35,6 +38,7 @@ type Config struct {
 	Docs        []docs.Source `json:"docs"`
 	ToTextPy    string        `json:"totext_py"` // tools/totext.py 绝对路径；空则按可执行文件位置推
 	Sessions    SessConf      `json:"sessions"`
+	PeopleFile  string        `json:"people_file"` // 人物 / 工具 / 流程真值 YAML；空 = ~/.config/work-kg/people.yaml
 }
 
 // SessConf 是会话抽取的配置。
@@ -93,6 +97,8 @@ func main() {
 	limit := fs.Int("limit", 0, "sessions: 最多处理几个会话（0 = 不限）")
 	match := fs.String("match", "", "sessions: 只处理路径或首条消息含此子串的会话")
 	dry := fs.Bool("dry", false, "sessions: 只统计要发多少字，不调用模型")
+	collect := fs.Bool("collect", false, "people: 采集 git 提交与 GitHub PR 作者 / 评审人")
+	feishu := fs.Bool("feishu", false, "people: 用 feishu-gw 按姓名查 open_id（只收唯一命中）")
 	_ = fs.Parse(os.Args[2:])
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
@@ -109,6 +115,8 @@ func main() {
 		err = runDocs(cfg, st, *only)
 	case "sessions":
 		err = runSessions(cfg, st, *limit, *match, *dry)
+	case "people":
+		err = runPeople(cfg, st, *collect, *feishu)
 	case "mcp":
 		err = mcp.Serve(query.Q{DB: st.DB}, os.Stdin, os.Stdout)
 	case "stats":
@@ -230,6 +238,91 @@ func runDocs(cfg *Config, st *store.Store, only string) error {
 			fmt.Println("  skip:", s)
 		}
 	}
+	return nil
+}
+
+// 协作层的三个来源：YAML 真值、采集结果、正文里提到人的边；各自整体替换，互不覆盖。
+const (
+	srcPeople   = "people"
+	srcCollect  = "people-collect"
+	srcMentions = "people-mentions"
+	srcFeishu   = "people-feishu"
+)
+
+func runPeople(cfg *Config, st *store.Store, collect, feishu bool) error {
+	path := cfg.PeopleFile
+	if path == "" {
+		path = filepath.Join(filepath.Dir(defaultConfigPath()), "people.yaml")
+	}
+	f, err := people.Load(path)
+	if err != nil {
+		return err
+	}
+	nodes, edges, err := people.Build(f)
+	if err != nil {
+		return err
+	}
+	if err := st.Replace(srcPeople, nodes, edges); err != nil {
+		return fmt.Errorf("write people: %w", err)
+	}
+	fmt.Printf("people: nodes=%d edges=%d (%s)\n", len(nodes), len(edges), path)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if feishu { // 单独一个来源：只查飞书时不冲掉 git / gh 采集结果
+		g := *f
+		g.Repos = nil
+		fe, rep := people.Collect(ctx, &g, people.CollectOptions{Feishu: true})
+		if err := st.Replace(srcFeishu, nil, fe); err != nil {
+			return fmt.Errorf("write people-feishu: %w", err)
+		}
+		fmt.Printf("feishu: ids=%d problems=%d\n", len(rep.Feishu), len(rep.Problems))
+		for _, p := range rep.Problems {
+			fmt.Println("  problem:", p)
+		}
+	}
+	if collect {
+		dirs := map[string]string{}
+		for _, r := range cfg.Repos {
+			dirs[r.Name] = r.Dir
+		}
+		ce, rep := people.Collect(ctx, f, people.CollectOptions{RepoDirs: dirs})
+		if err := st.Replace(srcCollect, nil, ce); err != nil {
+			return fmt.Errorf("write people-collect: %w", err)
+		}
+		fmt.Printf("collect: edges=%d problems=%d\n", len(ce), len(rep.Problems))
+		for _, p := range rep.Problems {
+			fmt.Println("  problem:", p)
+		}
+		type kv struct {
+			k string
+			n int
+		}
+		var um []kv
+		for k, n := range rep.Unmatched {
+			um = append(um, kv{k, n})
+		}
+		sort.Slice(um, func(i, j int) bool { return um[i].n > um[j].n || (um[i].n == um[j].n && um[i].k < um[j].k) })
+		if len(um) > 0 {
+			fmt.Printf("对不上人的身份（%d 个，补进 YAML 的 aliases / github 后重跑）：\n", len(um))
+		}
+		for i, x := range um {
+			if i >= 60 {
+				fmt.Printf("  ... %d more\n", len(um)-60)
+				break
+			}
+			fmt.Printf("  %5d  %s\n", x.n, x.k)
+		}
+	}
+
+	me, err := people.Mentions(st.DB, f)
+	if err != nil {
+		return err
+	}
+	if err := st.Replace(srcMentions, nil, me); err != nil {
+		return fmt.Errorf("write people-mentions: %w", err)
+	}
+	fmt.Printf("mentions: edges=%d\n", len(me))
 	return nil
 }
 
